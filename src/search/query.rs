@@ -5,6 +5,7 @@ use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use regex::{Regex, RegexBuilder};
 
 use super::index::FileRecord;
+use crate::util;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortField {
@@ -512,12 +513,16 @@ impl<'a> Parser<'a> {
                 _ => Err("type: 只支持 file 或 dir".into()),
             },
             "name" => Ok(Term::NameContains(lower_value)),
-            "path" => Ok(Term::PathContains(lower_value)),
+            "path" => Ok(Term::PathContains(util::normalize_separators(&lower_value))),
             "startwith" | "sw" => Ok(Term::StartsWith(lower_value)),
             "endwith" | "ew" => Ok(Term::EndsWith(lower_value)),
             "len" => Ok(Term::Len(parse_u64_compare(&lower_value, "len")?)),
             "depth" => Ok(Term::Depth(parse_u64_compare(&lower_value, "depth")?)),
-            "root" => Ok(Term::RootPrefix(lower_value.trim_end_matches('\\').to_string())),
+            "root" => Ok(Term::RootPrefix(
+                util::normalize_separators(&lower_value)
+                    .trim_end_matches(|c| c == '\\' || c == '/')
+                    .to_string(),
+            )),
             "empty" => Ok(Term::Empty(!matches!(lower_value.as_str(), "false" | "0" | "no"))),
             "audio" | "doc" | "pic" | "video" | "zip" | "exe" | "image" | "music" => {
                 let macro_name = if concept == "image" { "pic" } else if concept == "music" { "audio" } else { concept.as_str() };
@@ -537,6 +542,9 @@ impl<'a> Parser<'a> {
         let text = text.trim().to_string();
         let case_sensitive = self.options.match_case;
         let target_path = self.options.match_path;
+        // Path needles are compared against the canonical index form, which uses
+        // backslashes on Windows; a needle typed with slashes is meant the same way.
+        let text = if target_path { util::normalize_separators(&text) } else { text };
         let wildcard = if text.contains('*') || text.contains('?') {
             let mut pattern = String::from("(?i)^");
             for ch in text.to_lowercase().chars() {
@@ -764,7 +772,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn record(name: &str, size: u64, modified: i64, is_dir: bool) -> FileRecord {
-        let path = PathBuf::from(format!("C:/demo/{name}"));
+        let path = util::normalized_path(&PathBuf::from(format!("C:/demo/{name}")));
         FileRecord {
             path: path.clone(),
             name: name.to_string(),
@@ -787,6 +795,19 @@ mod tests {
 
     fn opts() -> QueryOptions {
         QueryOptions::default()
+    }
+
+    #[test]
+    fn path_filters_match_either_separator_style() {
+        let records = vec![record("main.rs", 12, util_now(), false)];
+        for needle in [r"path:C:/demo", r"path:C:\demo", r"root:C:/demo"] {
+            let q = QueryProgram::parse(needle, &opts()).unwrap();
+            assert!(q.matches(&records[0]), "{needle} should match");
+        }
+        let mut path_opts = opts();
+        path_opts.match_path = true;
+        let q = QueryProgram::parse(r"demo/main", &path_opts).unwrap();
+        assert!(q.matches(&records[0]));
     }
 
     #[test]

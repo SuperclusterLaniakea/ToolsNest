@@ -46,6 +46,8 @@ pub struct FileRecord {
 
 impl FileRecord {
     pub fn from_path(path: &Path, depth: u16) -> Option<Self> {
+        let path = util::normalized_path(path);
+        let path = path.as_path();
         let meta = std::fs::symlink_metadata(path).ok()?;
         if meta.file_type().is_symlink() {
             return None;
@@ -63,7 +65,7 @@ impl FileRecord {
                 .unwrap_or_default()
         };
         let lower_name = name.to_lowercase();
-        let lower_path = path.to_string_lossy().to_lowercase();
+        let lower_path = normalize_id(path);
         let attributes = attributes_of(&meta);
         Some(Self {
             path: path.to_path_buf(),
@@ -461,6 +463,7 @@ fn connect(path: &Path) -> Result<Connection, String> {
     )
     .map_err(|e| format!("初始化索引数据库失败: {e}"))?;
     ensure_schema(&conn)?;
+    migrate_path_separators(&conn)?;
     Ok(conn)
 }
 
@@ -495,6 +498,42 @@ fn meta_value(conn: &Connection, key: &str) -> Option<String> {
         .optional()
         .ok()
         .flatten()
+}
+
+/// Indexes written before separator normalisation mix `E:/root\file` forms into
+/// ids and display paths, which breaks watcher matching and Explorer's `/select`.
+/// Rewrite them once; a row that collides with an already canonical id is dropped
+/// because the canonical copy is the authoritative one.
+fn migrate_path_separators(conn: &Connection) -> Result<(), String> {
+    if meta_value(conn, "path_norm").as_deref() == Some("1") {
+        return Ok(());
+    }
+    // Most indexes are already canonical, and rewriting a multi-million-row table to
+    // discover that costs two full scans. Stop at the first mixed-separator row instead
+    // and only mark the library as migrated when there is nothing to rewrite.
+    let dirty: i64 = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM files WHERE id LIKE '%/%')", [], |row| {
+            row.get(0)
+        })
+        .map_err(|e| e.to_string())?;
+    if dirty == 0 {
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('path_norm','1')", [])
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    conn.execute_batch(
+        r"BEGIN IMMEDIATE;
+          UPDATE OR IGNORE files
+             SET id = replace(id, '/', '\'),
+                 path = replace(path, '/', '\')
+           WHERE id LIKE '%/%';
+          DELETE FROM files WHERE id LIKE '%/%';
+          INSERT OR REPLACE INTO meta(key,value) VALUES('path_norm','1');
+          COMMIT;",
+    )
+    .map_err(|e| format!("规范化索引路径失败: {e}"))?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").ok();
+    Ok(())
 }
 
 fn write_meta(conn: &Connection, files: i64, folders: i64, errors: i64) -> Result<(), String> {
@@ -543,8 +582,12 @@ fn stmt_insert(stmt: &mut rusqlite::CachedStatement<'_>, record: &FileRecord) ->
     .map_err(|e| e.to_string())
 }
 
+/// Row ids are lower-case, backslash-separated absolute paths. Normalising the
+/// separators matters on Windows: walkdir yields `E:/root\sub` while the watcher
+/// yields `E:\root\sub`, and without a canonical form the two would be treated as
+/// different files. It also keeps `explorer.exe /select` working for stored paths.
 fn normalize_id(path: &Path) -> String {
-    path.to_string_lossy().to_lowercase()
+    util::normalized_path(path).to_string_lossy().to_lowercase()
 }
 
 /// The index database and its sidecar files must never be indexed, even when
@@ -902,6 +945,50 @@ mod tests {
         assert_eq!(hits.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["c.txt", "b.txt", "a.txt"]);
         let exact = db.exact("a.txt", SortField::Name, true, 10).unwrap();
         assert_eq!(exact.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Opening a library that still carries the old mixed-separator ids has to rewrite
+    /// them in place, and a row whose canonical twin already exists must not survive as
+    /// a duplicate.
+    #[cfg(windows)]
+    #[test]
+    fn legacy_separator_rows_are_rewritten_on_open() {
+        let root = std::env::temp_dir().join(format!("fts_norm_test_{}", std::process::id()));
+        let db_path = root.join("search.db");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("seed.txt"), "0").unwrap();
+        let cancel = AtomicBool::new(false);
+        build_database(&db_path, &[root.clone()], &IndexOptions::default(), &cancel, |_, _| {}).unwrap();
+
+        let insert = r"INSERT OR REPLACE INTO files(
+                id, path, name, lower_name, ext, size, modified, created, accessed, is_dir, depth, attributes)
+              VALUES(?1, ?2, ?3, ?3, 'txt', 1, 1, 1, 1, 0, 2, 0)";
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("DELETE FROM meta WHERE key='path_norm'", []).unwrap();
+            conn.execute(insert, rusqlite::params!["t:/legacy/old.txt", r"T:\legacy\old.txt", "old.txt"]).unwrap();
+            conn.execute(insert, rusqlite::params!["t:/legacy/twin.txt", r"T:/legacy/twin.txt", "twin.txt"]).unwrap();
+            conn.execute(insert, rusqlite::params![r"t:\legacy\twin.txt", r"T:\legacy\twin.txt", "twin.txt"]).unwrap();
+        }
+
+        let db = SearchDb::new(&db_path);
+        // The rewrite happens the first time the library is opened for real.
+        let summary = db.summary().unwrap();
+        assert!(summary.files >= 3);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let left: i64 = conn
+                .query_row("SELECT count(*) FROM files WHERE id LIKE '%/%'", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "mixed-separator ids must be gone after opening");
+            assert_eq!(meta_value(&conn, "path_norm").as_deref(), Some("1"));
+        }
+        let query = QueryProgram::parse("twin", &QueryOptions::default()).unwrap();
+        let hits = db.query(&query, SortField::Name, true, 10).unwrap();
+        assert_eq!(hits.len(), 1, "the canonical twin replaces the legacy copy");
+        assert_eq!(hits[0].path, std::path::Path::new(r"T:\legacy\twin.txt"));
         let _ = fs::remove_dir_all(&root);
     }
 }

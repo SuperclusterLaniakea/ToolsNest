@@ -443,7 +443,7 @@ impl DuplicatesTab {
                                         }
                                     }
                                     if widgets::ghost_button(ui, Some(widgets::ToolIcon::Export), "保存结果").clicked() {
-                                        if let Some(path) = super::save_file("duplicates.fts.json", "JSON 文件", &["json"]) {
+                                        if let Some(path) = super::save_file("duplicates.json", "JSON 文件", &["json"]) {
                                             match save_scan(&path, result, &self.scan_roots, self.mode) {
                                                 Ok(()) => env.toast("扫描结果已保存，可在以后载入", crate::app::ToastKind::Success),
                                                 Err(e) => env.toast(format!("保存失败: {e}"), crate::app::ToastKind::Error),

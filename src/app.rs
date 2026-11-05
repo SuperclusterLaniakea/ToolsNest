@@ -64,13 +64,13 @@ impl Tab {
     pub fn caption(self) -> &'static str {
         match self {
             Self::Search => "持久索引 + 精确匹配，按名称、路径、大小与日期瞬间定位",
-            Self::Docs => "全文检索 PDF、Word、Excel、PPT 与文本",
+            Self::Docs => "全文检索 PDF、DOCX、XLSX、PPTX、文本与代码",
             Self::Duplicates => "重复文件、相似图片与空间占用分析",
-            Self::Rename => "规则流水线、标签模板与批量改名预览",
+            Self::Rename => "规则流水线与模板改名，支持重命名、复制、移动",
             Self::Sync => "镜像 / 更新 / 双向同步，高速并行复制",
             Self::Merge => "把整个代码目录汇成一份可读文档",
             Self::Lister => "目录盘点并导出 CSV / Excel 清单",
-            Self::Cleaner => "安全扫描系统与应用缓存，一键释放空间",
+            Self::Cleaner => "扫描系统、浏览器与开发工具缓存，默认移入回收站",
         }
     }
     pub fn icon(self) -> ToolIcon {
@@ -128,7 +128,6 @@ pub struct App {
     pub dirty: bool,
     toasts: Vec<Toast>,
     settings_open: bool,
-    about_open: bool,
     hidden_to_tray: bool,
     exit_requested: bool,
     last_autosave: Instant,
@@ -176,7 +175,6 @@ impl App {
             dirty: false,
             toasts: Vec::new(),
             settings_open: false,
-            about_open: false,
             hidden_to_tray,
             exit_requested: false,
             last_autosave: Instant::now(),
@@ -344,7 +342,7 @@ impl App {
         self.scheduled_clean = Some(receiver);
         self.status = "定时清理正在后台运行…".into();
         std::thread::Builder::new()
-            .name("fts-scheduled-clean".into())
+            .name("toolsnest-scheduled-clean".into())
             .spawn(move || {
                 let cancel = AtomicBool::new(false);
                 let scan = crate::cleaner::scan(&rules, &cancel, &mut |_| {});

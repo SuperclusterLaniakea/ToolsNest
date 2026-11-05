@@ -169,7 +169,7 @@ mod platform {
             let monitoring = Arc::new(AtomicBool::new(monitoring));
             let monitoring_for_thread = Arc::clone(&monitoring);
             std::thread::Builder::new()
-                .name("fts-tray".into())
+                .name("toolsnest-tray".into())
                 .spawn(move || {
                     unsafe { run(event_tx, monitoring_for_thread, ready_tx) };
                     let _ = done_tx.send(());

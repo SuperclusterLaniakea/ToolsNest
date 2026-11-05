@@ -199,14 +199,7 @@ impl DocsTab {
             .docs
             .databases
             .iter()
-            .filter(|db| {
-                data_dir
-                    .join("docs")
-                    .join(&db.id)
-                    .join("index")
-                    .join("meta.json")
-                    .exists()
-            })
+            .filter(|db| crate::docs::has_index(&data_dir.join("docs").join(&db.id)))
             .map(|db| PathBuf::from(&db.root_dir))
             .collect()
     }
@@ -218,13 +211,7 @@ impl DocsTab {
         let data_dir = env.data_dir;
         let mut affected = false;
         for db in &env.config.docs.databases {
-            let indexed = data_dir
-                .join("docs")
-                .join(&db.id)
-                .join("index")
-                .join("meta.json")
-                .exists();
-            if !indexed {
+            if !crate::docs::has_index(&data_dir.join("docs").join(&db.id)) {
                 continue;
             }
             if paths.iter().any(|path| path.starts_with(&db.root_dir)) {
@@ -320,7 +307,7 @@ impl DocsTab {
                 );
                 ui.add_space(10.0);
 
-                section_card(ui, "文档库", Some("PDF / Word / Excel / PPT / 文本 全文索引，全部在本机完成"), |ui| {
+                section_card(ui, "文档库", Some("PDF / DOCX / XLSX / PPTX / ODT / RTF 与文本代码全文索引，单文件上限 96 MB，全程本机完成"), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let db_name = db.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "尚未创建文档库".into());
                         egui::ComboBox::from_id_salt("doc_db_select")

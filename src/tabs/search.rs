@@ -459,7 +459,7 @@ impl SearchTab {
                         let hint = if self.exact_name {
                             "输入完整文件名（不区分大小写），例如：report.docx"
                         } else {
-                            "输入文件名，支持  AND / OR / NOT、size:>10mb、ext:rs、date:today 等语法"
+                            "输入文件名，支持 AND / OR / NOT、size:>10mb、ext:rs、dm:today 等语法（dm 修改 / dc 创建 / da 访问）"
                         };
                         let response = ui.add_sized(
                             [width, 32.0],
@@ -555,7 +555,7 @@ impl SearchTab {
                             ui,
                             widgets::ToolIcon::Search,
                             if self.searched { "没有匹配的文件" } else { "输入条件开始搜索" },
-                            "支持组合条件、通配符、正则以及 size / ext / date 过滤器。",
+                            "支持组合条件、通配符、正则以及 size / ext / dm / dc / da 等过滤器。",
                         );
                         return;
                     }

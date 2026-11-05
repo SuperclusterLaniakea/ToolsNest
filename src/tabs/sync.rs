@@ -86,7 +86,7 @@ impl SyncTab {
     }
 
     fn save_job(&mut self, env: &mut TabEnv) {
-        let Some(path) = super::save_file("sync-job.fts.toml", "TOML 任务", &["toml"]) else {
+        let Some(path) = super::save_file("sync-job.toml", "TOML 任务", &["toml"]) else {
             return;
         };
         let options = options_from(&env.config.sync);
@@ -282,7 +282,7 @@ impl SyncTab {
                         ui.label("");
                         ui.end_row();
                     });
-                small_muted(ui, "范围值为 0 表示不限制；校验会读取两侧内容计算 BLAKE3，速度略慢但更可靠。");
+                small_muted(ui, "最小/最大体积填 0 表示不限制；缓冲填 0 等同无缓冲复制；并发设为 1 时按顺序执行；校验会读取两侧内容计算 BLAKE3，速度略慢但更可靠。");
             }
         });
         ui.add_space(8.0);

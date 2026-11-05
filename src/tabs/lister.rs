@@ -106,7 +106,7 @@ impl ListerTab {
     }
 
     fn draw_options(&mut self, ui: &mut egui::Ui, env: &mut TabEnv) {
-        section_card(ui, "盘点目录", Some("递归深度、扩展名与文件名过滤可自由组合"), |ui| {
+        section_card(ui, "盘点目录", Some("递归开关、文件名与扩展名过滤可自由组合（清单只统计文件）"), |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("目录").size(11.5).color(theme::dim(ui)));
                 let width = (ui.available_width() - 100.0).max(200.0);
@@ -347,7 +347,7 @@ impl ListerTab {
                             ui,
                             widgets::ToolIcon::Grid,
                             "目录盘点与清单导出",
-                            "扫描指定目录并导出 Excel / CSV，包含名称、类型、大小、三个时间戳与完整路径。",
+                            "扫描指定目录并导出 Excel / CSV，列为文件名、扩展名、大小、完整路径与创建/修改/访问时间，仅统计文件。",
                         );
                     });
                 }

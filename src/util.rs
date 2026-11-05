@@ -55,7 +55,66 @@ pub fn duration_short(d: Duration) -> String {
 }
 
 pub fn open_path(path: &Path) {
-    let _ = open::that_detached(path);
+    let _ = open::that_detached(&normalized_path(path));
+}
+
+/// Windows keeps accepting `E:/dir\file` style mixed separators, but Explorer's
+/// `/select,` and several shell APIs only understand backslashes. Normalising
+/// once here keeps indexing, revealing and opening consistent.
+pub fn normalized_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if text.contains('/') {
+            return PathBuf::from(text.replace('/', "\\"));
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Same normalisation for a typed search needle: an index stores canonical
+/// backslash paths on Windows, so `E:/dir` should still match `E:\dir`.
+pub fn normalize_separators(text: &str) -> String {
+    #[cfg(windows)]
+    {
+        if text.contains('/') {
+            return text.replace('/', "\\");
+        }
+    }
+    text.to_string()
+}
+
+/// Absolute, back-slash separated, non-verbatim path used for shell commands.#[cfg(windows)]
+fn shell_path(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let text = normalized_path(&absolute).to_string_lossy().to_string();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    text
+}
+
+/// Explorer expects one verbatim argument. `/select` only works when the path is
+/// quoted as-is and uses backslashes; a mixed `E:/dir\file` form (or Rust's default
+/// quoting, which wraps the whole `/select,…` blob) silently opens the default folder.
+#[cfg(windows)]
+fn explorer_argument(path: &Path) -> Option<String> {
+    let target = shell_path(path);
+    if target.is_empty() {
+        return None;
+    }
+    Some(if path.is_dir() {
+        format!("\"{target}\"")
+    } else {
+        format!("/select,\"{target}\"")
+    })
 }
 
 pub fn reveal_path(path: &Path) {
@@ -63,13 +122,13 @@ pub fn reveal_path(path: &Path) {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut cmd = std::process::Command::new("explorer.exe");
-        if path.is_dir() {
-            cmd.arg(path);
-        } else {
-            cmd.arg(format!("/select,{}", path.display()));
-        }
-        let _ = cmd.creation_flags(CREATE_NO_WINDOW).spawn();
+        let Some(argument) = explorer_argument(path) else {
+            return;
+        };
+        let _ = std::process::Command::new("explorer.exe")
+            .raw_arg(argument)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
     }
     #[cfg(not(windows))]
     {
@@ -344,4 +403,32 @@ pub fn deletion_blocked(path: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_select_argument_is_quoted_and_backslashed() {
+        // join() adds the native separator, so the input keeps the mixed form
+        // produced by walkdir on Windows.
+        let missing = &PathBuf::from("E:/ToolsNest/does-not-exist").join("report.txt");
+        assert_eq!(
+            explorer_argument(missing).as_deref(),
+            Some(r#"/select,"E:\ToolsNest\does-not-exist\report.txt""#)
+        );
+    }
+
+    #[test]
+    fn explorer_open_argument_for_a_directory_has_no_select() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let argument = explorer_argument(dir).expect("manifest dir exists");
+        assert!(argument.starts_with('"') && argument.ends_with('"'), "{argument}");
+        assert!(!argument.contains("/select"), "{argument}");
+        assert!(
+            !argument[1..argument.len() - 1].contains('/'),
+            "{argument}"
+        );
+    }
 }

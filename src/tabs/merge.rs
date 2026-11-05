@@ -94,7 +94,7 @@ impl MergeTab {
     }
 
     fn draw_options(&mut self, ui: &mut egui::Ui, env: &mut TabEnv) {
-        section_card(ui, "代码目录", Some("递归收集文本文件，跳过二进制、隐藏依赖与超大文件"), |ui| {
+        section_card(ui, "代码目录", Some("递归收集文本文件，跳过二进制与超大文件；默认排除 node_modules / target / .git"), |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("目录").size(11.5).color(theme::dim(ui)));
                 let width = (ui.available_width() - 100.0).max(200.0);
@@ -296,7 +296,7 @@ impl MergeTab {
                             ui,
                             widgets::ToolIcon::Layers,
                             "把整个代码目录汇成一份文档",
-                            "适合提交给评审、归档或交给 AI 阅读；二进制文件和依赖目录会被自动跳过。",
+                            "适合提交给评审、归档或交给 AI 阅读；按扩展名与排除目录过滤，含空字节的二进制文件会被跳过。",
                         );
                     });
                 }

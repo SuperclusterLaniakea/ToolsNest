@@ -49,7 +49,7 @@ impl MonitorHub {
         self.control = Some(control_tx);
         let ctx = self.ctx.clone();
         let _ = std::thread::Builder::new()
-            .name("fts-monitor".into())
+            .name("toolsnest-monitor".into())
             .spawn(move || worker(watched, update_tx, ctx, control_rx));
     }
 

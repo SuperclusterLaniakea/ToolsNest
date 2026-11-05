@@ -339,7 +339,7 @@ impl CleanerTab {
                 if widgets::toggle_switch(ui, &mut env.config.cleaner.schedule_enabled).changed() {
                     env.mark_dirty();
                 }
-                small_muted(ui, "每日自动清理安全缓存");
+                small_muted(ui, "每日自动清理非敏感规则（需保持程序运行）");
                 ui.add_space(6.0);
                 ui.label(RichText::new("时间").size(11.0).color(theme::dim(ui)));
                 if ui
@@ -613,7 +613,7 @@ impl CleanerTab {
                             ui,
                             widgets::ToolIcon::Broom,
                             "安全释放磁盘空间",
-                            "扫描系统、浏览器、开发工具与应用缓存；受保护路径会被自动跳过，默认移入回收站。",
+                            "扫描系统、浏览器、开发工具与应用缓存；受保护路径自动跳过，默认移入回收站，关闭该开关才会直接删除。",
                         );
                     });
                 }

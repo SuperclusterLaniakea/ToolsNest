@@ -24,6 +24,14 @@ const INDEX_DIR: &str = "index";
 const META_DB: &str = "meta.sqlite3";
 const TOKENIZER: &str = "jieba";
 
+/// A library can be updated incrementally once both halves of it exist: the
+/// Tantivy segments and our own metadata database. Tantivy writes its own file
+/// named `meta.json` inside the index folder, so that name must not double as our
+/// marker; we check the directory plus the database we own.
+pub fn has_index(base_dir: &Path) -> bool {
+    base_dir.join(META_DB).is_file() && base_dir.join(INDEX_DIR).is_dir()
+}
+
 const SKIP_DIRS: [&str; 14] = [
     "$recycle.bin",
     "system volume information",
@@ -302,7 +310,7 @@ pub fn build_index(
         return Err(format!("索引目录不存在: {}", root.display()));
     }
     let index_dir = base_dir.join(INDEX_DIR);
-    let rebuild = mode == BuildMode::Rebuild || !index_dir.join("meta.json").exists();
+    let rebuild = mode == BuildMode::Rebuild || !has_index(base_dir);
     let (index, schema, f) = if rebuild {
         if index_dir.exists() {
             let _ = std::fs::remove_dir_all(&index_dir);
@@ -377,7 +385,8 @@ pub fn build_index(
         if !entry.file_type().is_file() {
             continue;
         }
-        let path = entry.path();
+        let normalized = util::normalized_path(entry.path());
+        let path = normalized.as_path();
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
