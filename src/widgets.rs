@@ -536,7 +536,6 @@ pub fn pill(ui: &mut Ui, text: impl Into<String>, color: Color32) {
 }
 
 pub fn section_label(ui: &mut Ui, text: &str) {
-    ui.add_space(2.0);
     ui.label(
         egui::RichText::new(text)
             .size(12.0)
@@ -549,8 +548,8 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let mut frame = egui::Frame::new()
         .fill(ui.visuals().widgets.noninteractive.bg_fill)
         .stroke(Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::same(14));
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(10, 8));
     if !ui.is_enabled() {
         frame = frame.fill(ui.visuals().faint_bg_color);
     }
@@ -560,13 +559,13 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(egui::RichText::new(title).size(25.0).strong());
-            ui.add_space(2.0);
-            ui.label(egui::RichText::new(subtitle).size(12.5).color(theme::dim(ui)));
+            ui.label(egui::RichText::new(title).size(20.0).strong());
+            ui.add_space(1.0);
+            ui.label(egui::RichText::new(subtitle).size(11.5).color(theme::dim(ui)));
         });
         ui.with_layout(Layout::right_to_left(Align::Center), right);
     });
-    ui.add_space(10.0);
+    ui.add_space(6.0);
 }
 
 pub fn primary_button(ui: &mut Ui, icon: Option<ToolIcon>, text: &str) -> Response {
@@ -582,7 +581,7 @@ pub fn primary_button(ui: &mut Ui, icon: Option<ToolIcon>, text: &str) -> Respon
     .stroke(Stroke::NONE)
     .corner_radius(CornerRadius::same(8));
     if icon.is_some() {
-        button = button.min_size(Vec2::new(0.0, 32.0));
+        button = button.min_size(Vec2::new(0.0, 28.0));
     }
     let response = ui.add(button);
     if let Some(icon) = icon {
@@ -605,7 +604,7 @@ pub fn ghost_button(ui: &mut Ui, icon: Option<ToolIcon>, text: &str) -> Response
         .stroke(stroke)
         .corner_radius(CornerRadius::same(8));
     if icon.is_some() {
-        button = button.min_size(Vec2::new(0.0, 30.0));
+        button = button.min_size(Vec2::new(0.0, 26.0));
     }
     let response = ui.add(button);
     if let Some(icon) = icon {
@@ -631,7 +630,7 @@ pub fn danger_button(ui: &mut Ui, icon: Option<ToolIcon>, text: &str) -> Respons
     .stroke(Stroke::new(1.0, theme::DANGER.gamma_multiply(0.45)))
     .corner_radius(CornerRadius::same(8));
     if icon.is_some() {
-        button = button.min_size(Vec2::new(0.0, 30.0));
+        button = button.min_size(Vec2::new(0.0, 26.0));
     }
     let response = ui.add(button);
     if let Some(icon) = icon {
@@ -646,22 +645,22 @@ pub fn danger_button(ui: &mut Ui, icon: Option<ToolIcon>, text: &str) -> Respons
 }
 
 pub fn empty_state(ui: &mut Ui, icon: ToolIcon, title: &str, description: &str) {
-    ui.add_space(30.0);
+    ui.add_space(12.0);
     ui.vertical_centered(|ui| {
-        let size = Vec2::splat(52.0);
+        let size = Vec2::splat(40.0);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         ui.painter()
-            .circle_filled(rect.center(), 26.0, theme::ACCENT.gamma_multiply(0.08));
-        paint_icon(ui, rect.shrink(13.0), icon, theme::ACCENT.gamma_multiply(0.8));
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new(title).size(16.0).strong());
-        ui.add_space(3.0);
+            .circle_filled(rect.center(), 20.0, theme::ACCENT.gamma_multiply(0.08));
+        paint_icon(ui, rect.shrink(10.0), icon, theme::ACCENT.gamma_multiply(0.8));
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(title).size(14.5).strong());
+        ui.add_space(2.0);
         ui.label(
             egui::RichText::new(description)
-                .size(12.5)
+                .size(11.5)
                 .color(theme::dim(ui)),
         );
-        ui.add_space(12.0);
+        ui.add_space(6.0);
     });
 }
 
@@ -669,18 +668,18 @@ pub fn stat_card(ui: &mut Ui, label: &str, value: &str, accent: Color32) {
     egui::Frame::new()
         .fill(accent.gamma_multiply(0.07))
         .stroke(Stroke::new(1.0, accent.gamma_multiply(0.22)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(12, 9))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(9, 5))
         .show(ui, |ui| {
-            ui.set_min_width(112.0);
-            ui.label(egui::RichText::new(label).size(11.0).color(theme::dim(ui)));
-            ui.label(egui::RichText::new(value).size(16.0).strong().color(accent));
+            ui.set_min_width(96.0);
+            ui.label(egui::RichText::new(label).size(10.5).color(theme::dim(ui)));
+            ui.label(egui::RichText::new(value).size(14.5).strong().color(accent));
         });
 }
 
 pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Response {
     let response = ui.add_sized(
-        [width, 30.0],
+        [width, 26.0],
         egui::TextEdit::singleline(value)
             .hint_text(hint)
             .margin(Vec2::new(9.0, 6.0)),
@@ -701,7 +700,7 @@ pub fn path_row(
         let available = (ui.available_width() - 100.0).max(160.0);
         changed |= ui
             .add_sized(
-                [available, 30.0],
+                [available, 26.0],
                 egui::TextEdit::singleline(value)
                     .hint_text(hint)
                     .margin(Vec2::new(9.0, 6.0)),

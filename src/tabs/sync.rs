@@ -353,7 +353,7 @@ impl SyncTab {
                 .column(Column::remainder().at_least(180.0).clip(true))
                 .column(Column::initial(80.0).at_least(60.0).clip(true))
                 .column(Column::initial(170.0).at_least(90.0).clip(true))
-                .max_scroll_height(360.0)
+                .max_scroll_height(super::table_height(360.0))
                 .header(24.0, |mut header| {
                     for title in ["操作", "相对路径", "大小", "说明"] {
                         header.col(|ui| {

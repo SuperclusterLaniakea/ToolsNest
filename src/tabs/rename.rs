@@ -431,7 +431,7 @@ impl RenameTab {
                 .column(Column::remainder().at_least(170.0).clip(true))
                 .column(Column::initial(62.0).clip(true))
                 .column(Column::initial(120.0).at_least(60.0).clip(true))
-                .max_scroll_height(380.0)
+                .max_scroll_height(super::table_height(380.0))
                 .header(24.0, |mut header| {
                     for title in ["原名称", "", "新名称", "状态", "备注"] {
                         header.col(|ui| {

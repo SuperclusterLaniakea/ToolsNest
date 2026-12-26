@@ -477,7 +477,7 @@ impl DocsTab {
                             .column(Column::remainder().at_least(250.0).clip(true))
                             .column(Column::initial(54.0).at_least(44.0).clip(true))
                             .column(Column::initial(70.0).at_least(50.0).clip(true))
-                            .max_scroll_height(if detailed { 380.0 } else { 330.0 })
+                            .max_scroll_height(super::table_height(if detailed { 380.0 } else { 330.0 }))
                             .header(24.0, |mut header| {
                                 for title in ["文档", "位置", "匹配片段", "词频", "相关度"] {
                                     header.col(|ui| {

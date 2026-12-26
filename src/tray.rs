@@ -7,7 +7,7 @@ pub enum TrayEvent {
 #[cfg(windows)]
 mod platform {
     use super::TrayEvent;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::sync::Arc;
     use std::time::Duration;
@@ -17,6 +17,7 @@ mod platform {
     use winapi::um::errhandlingapi::GetLastError;
     use winapi::um::handleapi::CloseHandle;
     use winapi::um::libloaderapi::GetModuleHandleW;
+    use winapi::um::processthreadsapi::GetCurrentProcessId;
     use winapi::um::shellapi::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
@@ -31,8 +32,111 @@ mod platform {
     const ID_EXIT: usize = 103;
     const CLASS_NAME: &str = "ToolsNestTrayWindow";
 
+    /// HWND of the hidden tray-only window; used to exclude it when looking for the main window.
+    static TRAY_WINDOW: AtomicUsize = AtomicUsize::new(0);
+
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    struct FindWindowCtx {
+        pid: u32,
+        tray: HWND,
+        found: HWND,
+    }
+
+    /// Locate the real eframe/winit top-level window. `ViewportCommand::Visible(false)`
+    /// hides it, so it cannot be found via `FindWindowW` on visibility alone.
+    unsafe extern "system" fn enum_main_window(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let ctx = &mut *(lparam as *mut FindWindowCtx);
+        if hwnd.is_null() || hwnd == ctx.tray {
+            return 1;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != ctx.pid {
+            return 1;
+        }
+        if !GetWindow(hwnd, GW_OWNER).is_null() {
+            return 1;
+        }
+        // Never pick the hidden tray message window, even before TRAY_WINDOW is published.
+        let mut class_name = [0u16; 128];
+        let class_len = GetClassNameW(hwnd, class_name.as_mut_ptr(), class_name.len() as i32);
+        if class_len > 0 {
+            let class_text = String::from_utf16_lossy(&class_name[..class_len as usize]);
+            if class_text == CLASS_NAME {
+                return 1;
+            }
+        }
+        let mut title = [0u16; 256];
+        let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+        if len <= 0 {
+            return 1;
+        }
+        let text = String::from_utf16_lossy(&title[..len as usize]);
+        if !text.contains("ToolsNest") {
+            return 1;
+        }
+        ctx.found = hwnd;
+        0
+    }
+
+    fn main_window() -> HWND {
+        unsafe {
+            let mut ctx = FindWindowCtx {
+                pid: GetCurrentProcessId(),
+                tray: TRAY_WINDOW.load(Ordering::Relaxed) as HWND,
+                found: std::ptr::null_mut(),
+            };
+            EnumWindows(Some(enum_main_window), &mut ctx as *mut _ as LPARAM);
+            ctx.found
+        }
+    }
+
+    pub fn main_window_visible() -> bool {
+        let hwnd = main_window();
+        !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) != 0 }
+    }
+
+    /// Windows blocks plain `SetForegroundWindow` from a background process. Combine every
+    /// documented workaround: restore, attach to the foreground thread, a temporary TOPMOST
+    /// flip, then the activation calls. Must run on a thread that just received user input
+    /// (the tray thread) or right after eframe applied its ViewportCommands.
+    unsafe fn bring_main_to_front() {
+        let hwnd = main_window();
+        if hwnd.is_null() {
+            return;
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        AllowSetForegroundWindow(ASFW_ANY);
+
+        let foreground = GetForegroundWindow();
+        let target_thread = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+        let foreground_thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+        let attached = foreground_thread != 0
+            && target_thread != 0
+            && foreground_thread != target_thread
+            && AttachThreadInput(foreground_thread, target_thread, 1) != 0;
+
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        SetForegroundWindow(hwnd);
+        BringWindowToTop(hwnd);
+        SetActiveWindow(hwnd);
+        SwitchToThisWindow(hwnd, 1);
+
+        if attached {
+            AttachThreadInput(foreground_thread, target_thread, 0);
+        }
+    }
+
+    pub fn force_foreground_main() {
+        unsafe { bring_main_to_front() }
     }
 
     struct TrayShared {
@@ -49,6 +153,9 @@ mod platform {
             if msg == WM_TRAY {
                 match lparam as u32 {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        // The tray thread just received the click, so Windows grants it
+                        // foreground rights here. Activating on the UI thread alone is not enough.
+                        force_foreground_main();
                         let _ = (*ptr).sender.send(TrayEvent::Show);
                     }
                     WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(ptr),
@@ -86,6 +193,9 @@ mod platform {
             _ => None,
         };
         if let Some(event) = event {
+            if matches!(event, TrayEvent::Show) {
+                force_foreground_main();
+            }
             let _ = (*ptr).sender.send(event);
         }
     }
@@ -253,6 +363,7 @@ mod platform {
             taskbar_created,
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, boxed as isize);
+        TRAY_WINDOW.store(hwnd as usize, Ordering::Relaxed);
         add_icon(boxed);
         let _ = ready.send(hwnd as usize);
 
@@ -266,6 +377,7 @@ mod platform {
             DispatchMessageW(&message);
         }
         remove_icon(boxed);
+        TRAY_WINDOW.store(0, Ordering::Relaxed);
         drop(Box::from_raw(boxed));
         UnregisterClassW(class_name.as_ptr(), instance);
     }
@@ -339,6 +451,12 @@ mod platform {
     pub fn show_requested() -> bool {
         false
     }
+
+    pub fn force_foreground_main() {}
+
+    pub fn main_window_visible() -> bool {
+        false
+    }
 }
 
 pub use platform::Tray;
@@ -349,4 +467,14 @@ pub fn acquire_single_instance() -> bool {
 
 pub fn show_requested() -> bool {
     platform::show_requested()
+}
+
+/// Force the eframe main window to the foreground (taskbar / tray / single-instance paths).
+pub fn force_foreground_main() {
+    platform::force_foreground_main()
+}
+
+/// Whether the native main window is currently visible (used to detect a taskbar restore).
+pub fn main_window_visible() -> bool {
+    platform::main_window_visible()
 }

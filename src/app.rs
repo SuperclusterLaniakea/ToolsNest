@@ -119,6 +119,12 @@ struct Toast {
     born: Instant,
 }
 
+struct LogLine {
+    time: String,
+    kind: ToastKind,
+    text: String,
+}
+
 pub struct App {
     pub config_store: ConfigStore,
     pub config: AppConfig,
@@ -131,18 +137,24 @@ pub struct App {
     hidden_to_tray: bool,
     exit_requested: bool,
     last_autosave: Instant,
-    start_minimized: bool,
     elevated: bool,
     pub monitoring_events: u64,
-    pub quick_focus: bool,
     screenshot_path: Option<PathBuf>,
     screenshot_requested: bool,
     frames: u64,
+    /// Remaining frames during which we keep forcing the native window to the foreground.
+    /// ViewportCommands are applied at the end of a frame, so the first Win32 call has to
+    /// happen on the *next* frame, after the window has become visible again.
+    foreground_retry: u8,
+    logs: Vec<LogLine>,
+    last_logged_status: String,
+    show_log_panel: bool,
     tray: Option<crate::tray::Tray>,
     monitor: crate::monitor::MonitorHub,
     scheduled_clean: Option<mpsc::Receiver<(String, Option<String>)>>,
     last_schedule_check: Option<Instant>,
 }
+
 
 impl App {
     pub fn new(
@@ -178,13 +190,15 @@ impl App {
             hidden_to_tray,
             exit_requested: false,
             last_autosave: Instant::now(),
-            start_minimized,
             elevated: util::is_elevated(),
             monitoring_events: 0,
-            quick_focus: false,
             screenshot_path,
             screenshot_requested: false,
             frames: 0,
+            foreground_retry: 0,
+            logs: Vec::new(),
+            last_logged_status: String::new(),
+            show_log_panel: true,
             tray,
             monitor,
             scheduled_clean: None,
@@ -198,8 +212,10 @@ impl App {
     }
 
     pub fn toast(&mut self, text: impl Into<String>, kind: ToastKind) {
+        let text = text.into();
+        self.push_log(text.clone(), kind);
         self.toasts.push(Toast {
-            text: text.into(),
+            text,
             kind,
             born: Instant::now(),
         });
@@ -208,8 +224,18 @@ impl App {
         }
     }
 
-    pub fn mark_dirty(&mut self) {
-        self.dirty = true;
+    fn push_log(&mut self, text: String, kind: ToastKind) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.logs.push(LogLine {
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            kind,
+            text,
+        });
+        if self.logs.len() > 200 {
+            self.logs.remove(0);
+        }
     }
 
     pub fn save(&mut self) {
@@ -227,6 +253,10 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        // Windows applies viewport commands at the end of the frame. Keep forcing the
+        // native HWND to the front for a few frames so both the hidden-to-tray and the
+        // minimized cases end up on top.
+        self.foreground_retry = 5;
         ctx.request_repaint();
     }
 
@@ -544,7 +574,7 @@ impl App {
                     } else {
                         theme::LIGHT_BG
                     })
-                    .inner_margin(egui::Margin { left: 22, right: 22, top: 14, bottom: 10 }),
+                    .inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 6 }),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -562,15 +592,26 @@ impl App {
                                     .color(theme::dim(ui)),
                             );
                         });
-                        ui.add_space(3.0);
-                        ui.label(RichText::new(self.tab.label()).size(24.0).strong());
+                        ui.add_space(1.0);
+                        ui.label(RichText::new(self.tab.label()).size(19.0).strong());
                         ui.label(
                             RichText::new(self.tab.caption())
-                                .size(12.0)
+                                .size(11.0)
                                 .color(theme::dim(ui)),
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let focused = crate::tabs::focus_results();
+                        if widgets::ghost_button(
+                            ui,
+                            Some(ToolIcon::Grid),
+                            if focused { "显示全部" } else { "结果优先" },
+                        )
+                        .on_hover_text("折叠各模块的选项卡片，把空间留给结果与日志")
+                        .clicked()
+                        {
+                            crate::tabs::set_focus_results(!focused);
+                        }
                         if widgets::IconButton::new(ToolIcon::Gear, "设置").show(ui).clicked() {
                             self.settings_open = true;
                         }
@@ -619,7 +660,7 @@ impl App {
                         }
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(3.0);
                 // Hairline divider with subtle accent gradient.
                 let rect = ui.available_rect_before_wrap();
                 let y = rect.top();
@@ -651,6 +692,9 @@ impl App {
                     widgets::draw_dot(ui, self.config.monitoring, theme::SUCCESS);
                     ui.label(RichText::new(&self.status).size(11.0).color(theme::dim(ui)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button(if self.show_log_panel { "日志 ▲" } else { "日志 ▼" }).clicked() {
+                            self.show_log_panel = !self.show_log_panel;
+                        }
                         ui.label(
                             RichText::new(chrono::Local::now().format("%Y-%m-%d %H:%M").to_string())
                                 .size(10.5)
@@ -674,6 +718,68 @@ impl App {
             });
     }
 
+    /// Always-visible status / log dock. Previously status and log output lived at the
+    /// bottom of each tab's ScrollArea and could only be reached by scrolling.
+    fn draw_log_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.show_log_panel {
+            return;
+        }
+        let bg = if self.config.theme == ThemeChoice::Dark {
+            theme::SIDEBAR
+        } else {
+            theme::LIGHT_SIDEBAR
+        };
+        egui::Panel::bottom("status_log_dock")
+            .resizable(true)
+            .default_size(104.0)
+            .min_size(34.0)
+            .max_size(300.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(bg)
+                    .inner_margin(egui::Margin { left: 16, right: 16, top: 3, bottom: 3 }),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("状态 / 运行日志").size(10.5).strong().color(theme::ACCENT));
+                    ui.label(RichText::new(format!("{} 条", self.logs.len())).size(10.0).color(theme::dim(ui)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("隐藏").clicked() {
+                            self.show_log_panel = false;
+                        }
+                        if ui.small_button("清空").clicked() {
+                            self.logs.clear();
+                        }
+                        ui.label(RichText::new("可拖动上边缘调整高度").size(10.0).color(theme::dim(ui)));
+                    });
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("status_log_scroll")
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if self.logs.is_empty() {
+                            ui.label(RichText::new("暂无日志 · 操作与状态变化会实时记录在这里").size(10.5).color(theme::dim(ui)));
+                            return;
+                        }
+                        let start = self.logs.len().saturating_sub(80);
+                        for line in self.logs.iter().skip(start) {
+                            let color = match line.kind {
+                                ToastKind::Info => theme::dim(ui),
+                                ToastKind::Success => theme::SUCCESS,
+                                ToastKind::Warn => theme::WARN,
+                                ToastKind::Error => theme::DANGER,
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&line.time).size(10.0).color(theme::dim(ui).gamma_multiply(0.75)));
+                                ui.label(RichText::new(&line.text).size(10.5).color(color));
+                            });
+                        }
+                    });
+            });
+    }
+
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.save();
         if self.tray.is_none() {
@@ -688,21 +794,9 @@ impl App {
         self.toast("已隐藏到系统托盘，搜索与监控继续在后台运行", ToastKind::Info);
     }
 
-    fn draw_placeholder(&mut self, ui: &mut egui::Ui) {
-        widgets::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            widgets::empty_state(
-                ui,
-                self.tab.icon(),
-                self.tab.label(),
-                "该工作台正在装配中。",
-            );
-        });
-    }
-
     fn draw_content(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 22, right: 22, top: 0, bottom: 8 }))
+            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 16, top: 0, bottom: 4 }))
             .show(ui, |ui| {
                 let mut env = crate::tabs::TabEnv {
                     config: &mut self.config,
@@ -910,6 +1004,23 @@ impl eframe::App for App {
         self.process_monitoring(ctx);
         self.poll_scheduled_clean();
 
+        // A taskbar click can restore a window that was hidden with ViewportCommand::Visible(false).
+        // Detect that native restore and finish the activation for the user.
+        if self.hidden_to_tray && crate::tray::main_window_visible() {
+            self.hidden_to_tray = false;
+            self.foreground_retry = self.foreground_retry.max(3);
+        }
+        if self.foreground_retry > 0 {
+            self.foreground_retry -= 1;
+            crate::tray::force_foreground_main();
+            ctx.request_repaint();
+        }
+        if self.status != self.last_logged_status {
+            self.last_logged_status = self.status.clone();
+            let text = self.status.clone();
+            self.push_log(text, ToastKind::Info);
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.config.close_to_tray
                 && self.tray.is_some()
@@ -930,10 +1041,12 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::tabs::set_window_height(ui.max_rect().height());
         theme::paint_backdrop(&ctx, self.config.theme == ThemeChoice::Dark, ui.max_rect());
         self.draw_sidebar(ui);
         self.draw_header(ui);
         self.draw_footer(ui);
+        self.draw_log_panel(ui);
         self.draw_content(ui);
         self.draw_settings(&ctx);
         self.draw_toasts(&ctx);

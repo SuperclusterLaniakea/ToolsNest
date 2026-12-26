@@ -59,6 +59,145 @@ pub struct MergeOutput {
     pub errors: Vec<String>,
 }
 
+/// 扫描阶段产出的候选文件（仅元数据，不读取内容），供用户在合并前勾选。
+#[derive(Clone, Debug)]
+pub struct CandidateFile {
+    pub path: PathBuf,
+    pub rel: String,
+    pub ext: String,
+    pub language: String,
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+    /// 前 8KB 含有空字节，疑似二进制文件（默认不勾选，避免垃圾内容混入）。
+    pub binary: bool,
+}
+
+/// 仅扫描目录并返回候选文件元数据（不读取完整内容），用于合并前的勾选清单。
+pub fn scan(opts: &MergeOptions) -> Result<Vec<CandidateFile>, String> {
+    if opts.dir.as_os_str().is_empty() {
+        return Err("请选择要合并的代码目录".into());
+    }
+    if !opts.dir.is_dir() {
+        return Err("目录不存在或不是文件夹".into());
+    }
+    let extensions = opts.extensions.clone();
+    let mut files: Vec<CandidateFile> = Vec::new();
+    for entry in WalkDir::new(&opts.dir)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(rel_path) = path.strip_prefix(&opts.dir) else { continue };
+        if excluded(rel_path, &opts.excludes) {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !extensions.is_empty() && !extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext)) {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(e) => return Err(format!("读取 {} 失败: {e}", path.display())),
+        };
+        if opts.max_file_kb > 0 && meta.len() > opts.max_file_kb * 1024 {
+            continue;
+        }
+        let binary = match std::fs::File::open(path) {
+            Ok(mut f) => {
+                use std::io::Read;
+                let mut head = [0u8; 8192];
+                match f.read(&mut head) {
+                    Ok(n) => head[..n].iter().any(|b| *b == 0),
+                    Err(e) => return Err(format!("读取 {} 失败: {e}", path.display())),
+                }
+            }
+            Err(e) => return Err(format!("读取 {} 失败: {e}", path.display())),
+        };
+        let language = language_for(&ext).to_string();
+        let modified = meta.modified().ok();
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        files.push(CandidateFile {
+            path: path.to_path_buf(),
+            rel,
+            ext,
+            language,
+            size: meta.len(),
+            modified,
+            binary,
+        });
+    }
+    files.sort_by(|a, b| a.rel.to_lowercase().cmp(&b.rel.to_lowercase()));
+    Ok(files)
+}
+
+/// 读取被勾选的候选文件内容，跳过大文件与二进制，返回可用于生成合并文档的文件列表。
+pub fn read_selected(
+    candidates: &[CandidateFile],
+    selected: &std::collections::HashSet<String>,
+    max_file_kb: u64,
+) -> (Vec<MergeFile>, Vec<SkippedFile>) {
+    let max_bytes = max_file_kb.saturating_mul(1024);
+    let mut files = Vec::new();
+    let mut skipped = Vec::new();
+    for c in candidates {
+        if !selected.contains(&c.rel) {
+            continue;
+        }
+        if c.binary {
+            skipped.push(SkippedFile {
+                rel: c.rel.clone(),
+                reason: "疑似二进制文件，已跳过".into(),
+            });
+            continue;
+        }
+        if max_bytes > 0 && c.size > max_bytes {
+            skipped.push(SkippedFile {
+                rel: c.rel.clone(),
+                reason: "文件超过大小限制".into(),
+            });
+            continue;
+        }
+        match std::fs::read(&c.path) {
+            Ok(bytes) => {
+                let content = util::decode_text(&bytes).replace("\r\n", "\n");
+                let lines = content.lines().count();
+                files.push(MergeFile {
+                    path: c.path.clone(),
+                    rel: c.rel.clone(),
+                    size: c.size,
+                    content,
+                    lines,
+                    language: c.language.clone(),
+                });
+            }
+            Err(e) => skipped.push(SkippedFile {
+                rel: c.rel.clone(),
+                reason: format!("读取失败: {e}"),
+            }),
+        }
+    }
+    files.sort_by(|a, b| a.rel.to_lowercase().cmp(&b.rel.to_lowercase()));
+    (files, skipped)
+}
+
+/// 扫描 -> 按勾选读取 -> 生成合并文档，一步完成。
+pub fn merge_selected(
+    opts: &MergeOptions,
+    candidates: &[CandidateFile],
+    selected: &std::collections::HashSet<String>,
+) -> MergeOutput {
+    let (files, skipped) = read_selected(candidates, selected, opts.max_file_kb);
+    generate(opts, files, skipped)
+}
+
 pub fn parse_list(raw: &str) -> Vec<String> {
     raw.split([',', ';', '\n', ' '])
         .map(str::trim)

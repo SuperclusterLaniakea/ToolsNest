@@ -149,12 +149,14 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     v.widgets.inactive.bg_fill = if dark { panel_hi } else { Color32::from_rgb(243, 247, 250) };
 
     style.visuals = v;
-    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(12.0, 7.0);
-    style.spacing.menu_margin = 8.0.into();
-    style.spacing.window_margin = 12.0.into();
-    style.spacing.indent = 18.0;
-    style.spacing.interact_size.y = 30.0;
+    // Compact layout: option panels used to eat most of the viewport, pushing results,
+    // status and log output below the scroll fold.
+    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+    style.spacing.button_padding = egui::vec2(9.0, 4.0);
+    style.spacing.menu_margin = 6.0.into();
+    style.spacing.window_margin = 10.0.into();
+    style.spacing.indent = 12.0;
+    style.spacing.interact_size.y = 26.0;
     style.spacing.combo_width = 130.0;
     style.spacing.scroll = egui::style::ScrollStyle {
         bar_width: 8.0,

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use eframe::egui::{self, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -14,6 +15,14 @@ use crate::widgets;
 use super::{add_folders_button, job_cancel, job_running, job_start, job_take, job_view, path_chips, progress_row, section_card, stat_row, toggle_chip, Job, TabEnv};
 
 const MAX_PENDING_EVENTS: usize = 20_000;
+
+/// Everything the UI thread needs after a background query finishes.
+struct SearchOutcome {
+    query: String,
+    exact_name: bool,
+    elapsed_ms: u128,
+    result: Result<Vec<FileRecord>, String>,
+}
 
 pub struct SearchTab {
     pub query: String,
@@ -39,6 +48,17 @@ pub struct SearchTab {
     exact_name: bool,
     auto_loaded: bool,
     loading_index: bool,
+    /// SQLite queries run on a worker thread so a complex search never freezes the UI.
+    query_job: Job<SearchOutcome>,
+    /// A newer query arrived while the previous one was still running.
+    pending_search: bool,
+    query_ctx: Option<egui::Context>,
+    /// Everything-style resident index: the whole index lives in memory so a search
+    /// is a pure in-RAM scan/filter instead of a full-table SQLite query. Shared via
+    /// Arc so the worker thread reads it without copying.
+    mem_index: Option<Arc<Vec<FileRecord>>>,
+    /// Rebuilds `mem_index` off the UI thread after a build/load or incremental change.
+    mem_job: Job<Vec<FileRecord>>,
 }
 
 impl SearchTab {
@@ -74,6 +94,41 @@ impl SearchTab {
             exact_name: config.search.exact_name,
             auto_loaded: false,
             loading_index: false,
+            query_job: super::new_job(),
+            pending_search: false,
+            query_ctx: None,
+            mem_index: None,
+            mem_job: super::new_job(),
+        }
+    }
+
+    /// Load the whole SQLite index into an Arc<Vec<FileRecord>> on a worker thread.
+    /// This is the only place that pays for a full-table read; queries never do.
+    fn rebuild_mem_index(&mut self, ctx: &egui::Context) {
+        if !self.index_ready || !self.index_file.is_file() {
+            return;
+        }
+        if job_running(&self.mem_job) {
+            return;
+        }
+        let path = self.index_file.clone();
+        job_start(&self.mem_job, ctx, move |_cancel, sink| {
+            sink.set("加载内存索引", 0, 0, path.display().to_string());
+            SearchDb::new(path).load_all()
+        });
+    }
+
+    /// Collect a finished memory-index rebuild and re-run the pending query against it.
+    fn take_mem_index(&mut self, env: &mut TabEnv) {
+        let mut state = self.mem_job.lock().unwrap_or_else(|e| e.into_inner());
+        if state.running {
+            return;
+        }
+        if let Some(error) = state.error.take() {
+            env.toast(format!("内存索引加载失败: {error}"), crate::app::ToastKind::Error);
+        }
+        if let Some(records) = state.result.take() {
+            self.mem_index = Some(Arc::new(records));
         }
     }
 
@@ -90,40 +145,69 @@ impl SearchTab {
         self.indexed_roots.iter().map(PathBuf::from).collect()
     }
 
-    fn run_search(&mut self, env: &mut TabEnv) {
+    /// Start a query on a worker thread against the resident in-memory index.
+    /// No SQLite connection, no full-table SQL scan: this is the Everything-style
+    /// path that keeps even complex searches in the millisecond range.
+    fn start_query(&mut self, ctx: &egui::Context, env: &mut TabEnv) {
         if !self.index_ready {
             env.toast("请先建立文件索引", crate::app::ToastKind::Warn);
             return;
         }
-        let db = SearchDb::new(self.index_file.clone());
-        if !db.exists() {
+        if !self.index_file.is_file() {
             self.index_ready = false;
             env.toast("索引数据库不存在，请重新建立索引", crate::app::ToastKind::Warn);
             return;
         }
+        if job_running(&self.query_job) {
+            // Keep the newest request only; it will be started as soon as this one finishes.
+            self.pending_search = true;
+            return;
+        }
+        if job_running(&self.mem_job) {
+            // A rebuild is in flight (e.g. after an incremental change). Wait for it:
+            // querying the stale snapshot here would resurrect just-deleted files.
+            self.pending_search = true;
+            return;
+        }
+        // Memory index not built yet: remember the request and dispatch it as soon as
+        // the background rebuild delivers the resident index.
+        let Some(index) = self.mem_index.clone() else {
+            self.pending_search = true;
+            self.rebuild_mem_index(ctx);
+            return;
+        };
+        self.pending_search = false;
+        self.query_error = None;
+        let query = self.query.clone();
+        let exact_name = self.exact_name;
         let options = self.query_options(env);
-        let started = std::time::Instant::now();
         let sort = SortField::from_id(&env.config.search.sort_field);
         let ascending = env.config.search.sort_asc;
         let limit = env.config.search.max_results.max(1);
-        let result: Result<Vec<FileRecord>, String> = if self.exact_name {
-            let needle = self.query.trim().to_lowercase();
-            if needle.is_empty() {
-                Ok(Vec::new())
-            } else {
-                db.exact(&needle, sort, ascending, limit)
-            }
-        } else {
-            QueryProgram::parse(&self.query, &options)
-                .and_then(|program| db.query(&program, sort, ascending, limit))
+        job_start(&self.query_job, ctx, move |_cancel, sink| {
+            sink.set("内存检索", 0, 0, query.clone());
+            let started = std::time::Instant::now();
+            let result = run_memory_search(&index, &query, exact_name, &options, sort, ascending, limit);
+            Ok(SearchOutcome {
+                query,
+                exact_name,
+                elapsed_ms: started.elapsed().as_millis(),
+                result,
+            })
+        });
+    }
+
+    /// Apply a finished background query on the UI thread (cheap: only Vec assignment).
+    fn take_query_result(&mut self, env: &mut TabEnv) {
+        let Some(outcome) = job_take(&self.query_job) else {
+            return;
         };
-        match result {
+        match outcome.result {
             Ok(hits) => {
                 self.hits = hits;
-                self.query_error = None;
-                self.last_elapsed_ms = started.elapsed().as_millis();
+                self.last_elapsed_ms = outcome.elapsed_ms;
                 self.searched = true;
-                let q = self.query.trim().to_string();
+                let q = outcome.query.trim().to_string();
                 if !q.is_empty() {
                     env.config.search.last_query = q.clone();
                     env.config.search.history.retain(|h| h != &q);
@@ -133,7 +217,7 @@ impl SearchTab {
                 }
                 env.set_status(format!(
                     "文件搜索 · {} · 找到 {} 个结果，用时 {} ms",
-                    if self.exact_name { "精确匹配" } else { "查询" },
+                    if outcome.exact_name { "精确匹配" } else { "查询" },
                     self.hits.len(),
                     self.last_elapsed_ms
                 ));
@@ -141,6 +225,16 @@ impl SearchTab {
             Err(error) => {
                 self.query_error = Some(error.clone());
                 env.set_status(format!("查询语法错误 · {error}"));
+            }
+        }
+    }
+
+    /// Collect finished queries and immediately dispatch any queued newer query.
+    fn pump_query(&mut self, env: &mut TabEnv) {
+        self.take_query_result(env);
+        if self.pending_search {
+            if let Some(ctx) = self.query_ctx.clone() {
+                self.start_query(&ctx, env);
             }
         }
     }
@@ -210,7 +304,7 @@ impl SearchTab {
     pub fn apply_fs_events(
         &mut self,
         paths: &[PathBuf],
-        _ctx: &egui::Context,
+        ctx: &egui::Context,
         env: &mut TabEnv,
     ) -> bool {
         if !self.index_ready {
@@ -238,7 +332,10 @@ impl SearchTab {
             return true;
         }
         if self.apply_events_now(&relevant, env) {
-            self.refresh_query(env);
+            // SQLite now has the change; refresh the resident index so subsequent
+            // (and the current) searches see it without ever touching SQL again.
+            self.rebuild_mem_index(ctx);
+            self.refresh_query(ctx);
         }
         true
     }
@@ -287,14 +384,17 @@ impl SearchTab {
         }
     }
 
-    fn refresh_query(&mut self, env: &mut TabEnv) {
+    fn refresh_query(&mut self, ctx: &egui::Context) {
         if !self.searched || self.query.trim().is_empty() {
             return;
         }
-        self.run_search(env);
+        // Rebuild the resident index first, then re-run the query once the fresh
+        // snapshot is available. Running now would match against stale data.
+        self.pending_search = true;
+        self.rebuild_mem_index(ctx);
     }
 
-    fn finish_job(&mut self, summary: IndexSummary, env: &mut TabEnv) {
+    fn finish_job(&mut self, summary: IndexSummary, ctx: &egui::Context, env: &mut TabEnv) {
         let loading = self.loading_index;
         self.loading_index = false;
         self.index_ready = true;
@@ -309,7 +409,11 @@ impl SearchTab {
             self.index_options = options;
         }
         self.apply_pending_events(env);
-        self.run_search(env);
+        // The index on disk changed: drop any stale resident snapshot and rebuild it.
+        // start_query will then run against the fresh index once it is ready.
+        self.mem_index = None;
+        self.pending_search = true;
+        self.rebuild_mem_index(ctx);
         env.mark_dirty();
         env.toast(
             format!(
@@ -324,8 +428,13 @@ impl SearchTab {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, env: &mut TabEnv) {
         self.sync_config(env);
+        self.query_ctx = Some(ui.ctx().clone());
+        // Collect a finished resident-index rebuild first, so any queued query runs
+        // against the fresh snapshot instead of the previous one.
+        self.take_mem_index(env);
+        self.pump_query(env);
         if let Some(summary) = job_take(&self.job) {
-            self.finish_job(summary, env);
+            self.finish_job(summary, ui.ctx(), env);
         }
         if !self.auto_loaded {
             self.auto_loaded = true;
@@ -540,12 +649,19 @@ impl SearchTab {
                         });
                     }
                     if do_search {
-                        self.run_search(env);
+                        self.start_query(ui.ctx(), env);
                     }
                 });
                 ui.add_space(8.0);
 
                 section_card(ui, "搜索结果", Some("双击打开，右键查看更多操作"), |ui| {
+                    if job_running(&self.query_job) {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new("正在后台检索索引，界面保持可操作…").size(11.0).color(theme::ACCENT));
+                        });
+                        ui.add_space(3.0);
+                    }
                     if !self.index_ready {
                         widgets::empty_state(ui, widgets::ToolIcon::Search, "等待建立索引", "添加目录并点击“建立索引”，索引会写入本地 SQLite 数据库，并随文件变更增量更新。");
                         return;
@@ -568,7 +684,7 @@ impl SearchTab {
                         .column(Column::remainder().at_least(220.0).clip(true))
                         .column(Column::initial(92.0).at_least(70.0).clip(true))
                         .column(Column::initial(138.0).at_least(120.0).clip(true))
-                        .max_scroll_height(360.0)
+                        .max_scroll_height(super::table_height(360.0))
                         .header(24.0, |mut header| {
                             for title in ["名称", "所在位置", "大小", "修改时间"] {
                                 header.col(|ui| {
@@ -616,6 +732,46 @@ impl SearchTab {
                 });
                 ui.add_space(6.0);
             });
+    }
+}
+
+/// Everything-style search over the resident index. Matching and sorting happen
+/// entirely in RAM; `QueryProgram::search` was already purpose-built for this and
+/// used to be exercised only by tests.
+fn run_memory_search(
+    index: &[FileRecord],
+    query: &str,
+    exact_name: bool,
+    options: &QueryOptions,
+    sort: SortField,
+    ascending: bool,
+    limit: usize,
+) -> Result<Vec<FileRecord>, String> {
+    let needle = query.trim().to_lowercase();
+    if exact_name {
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Exact match uses the same case-insensitive comparison the SQLite path used.
+        let mut hits: Vec<FileRecord> = index
+            .iter()
+            .filter(|record| record.lower_name == needle)
+            .cloned()
+            .collect();
+        sort_records(&mut hits, sort, ascending);
+        if limit > 0 && hits.len() > limit {
+            hits.truncate(limit);
+        }
+        return Ok(hits);
+    }
+    let program = QueryProgram::parse(query, options)?;
+    Ok(program.search(index, sort, ascending, limit).into_iter().map(|i| index[i].clone()).collect())
+}
+
+fn sort_records(records: &mut [FileRecord], sort: SortField, ascending: bool) {
+    records.sort_by(|a, b| crate::search::query::compare_records(a, b, sort));
+    if !ascending {
+        records.reverse();
     }
 }
 
@@ -668,6 +824,7 @@ mod tests {
         tab.searched = true;
 
         let ctx = egui::Context::default();
+        tab.query_ctx = Some(ctx.clone());
         let mut status = String::new();
         let mut env = TabEnv {
             config: &mut config,
@@ -677,13 +834,28 @@ mod tests {
             dirty: false,
         };
 
+        fn wait_for_query(tab: &mut SearchTab, env: &mut TabEnv) {
+            for _ in 0..300 {
+                tab.take_mem_index(env);
+                tab.pump_query(env);
+                if !job_running(&tab.query_job) && !job_running(&tab.mem_job) && !tab.pending_search {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            tab.take_mem_index(env);
+            tab.pump_query(env);
+        }
+
         let added = root.join("added_note.txt");
         std::fs::write(&added, "hello").unwrap();
         assert!(tab.apply_fs_events(&[added.clone()], &ctx, &mut env));
+        wait_for_query(&mut tab, &mut env);
         assert!(tab.hits.iter().any(|hit| hit.name == "added_note.txt"));
 
         std::fs::remove_file(&added).unwrap();
         assert!(tab.apply_fs_events(&[added], &ctx, &mut env));
+        wait_for_query(&mut tab, &mut env);
         assert!(!tab.hits.iter().any(|hit| hit.name == "added_note.txt"));
         let _ = std::fs::remove_dir_all(&root);
     }

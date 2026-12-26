@@ -572,7 +572,7 @@ fn draw_files_table(ui: &mut egui::Ui, files: &[FileEntry], selected: &mut HashS
             .column(Column::remainder().at_least(260.0).clip(true))
             .column(Column::initial(90.0).at_least(70.0).clip(true))
             .column(Column::initial(140.0).at_least(110.0).clip(true))
-            .max_scroll_height(400.0)
+            .max_scroll_height(super::table_height(400.0))
             .header(24.0, |mut header| {
                 for title in ["", "路径", "大小", "修改时间"] {
                     header.col(|ui| {

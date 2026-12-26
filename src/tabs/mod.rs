@@ -8,7 +8,7 @@ pub mod search;
 pub mod sync;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
@@ -282,22 +282,68 @@ pub fn progress_row<T>(ui: &mut egui::Ui, job: &Job<T>) -> bool {
     cancelled
 }
 
+/// "结果优先" mode. When enabled all option cards start collapsed while results stay open.
+static FOCUS_RESULTS: AtomicBool = AtomicBool::new(false);
+/// Changing the mode bumps this so every card gets a fresh collapsing state.
+static LAYOUT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn focus_results() -> bool {
+    FOCUS_RESULTS.load(Ordering::Relaxed)
+}
+
+pub fn set_focus_results(on: bool) {
+    if FOCUS_RESULTS.swap(on, Ordering::Relaxed) != on {
+        LAYOUT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+const RESULT_TITLES: &[&str] = &[
+    "搜索结果", "检索结果", "文件清单", "扫描结果", "重命名预览",
+    "最近一次执行", "执行结果", "合并结果", "上次清理", "清理结果",
+];
+
+/// Result tables are nested inside each tab's outer ScrollArea, where `available_height`
+/// is infinite. Scale their design height with the real window height instead.
+/// The value is published once per frame by `App::ui` so callers don't need a second
+/// borrow of the `Ui` that `TableBuilder::new(ui)` already holds mutably.
+static WINDOW_HEIGHT: AtomicU32 = AtomicU32::new(820);
+
+pub fn set_window_height(height: f32) {
+    WINDOW_HEIGHT.store(height.max(320.0) as u32, Ordering::Relaxed);
+}
+
+pub fn table_height(base: f32) -> f32 {
+    let scale = (WINDOW_HEIGHT.load(Ordering::Relaxed) as f32 / 820.0).clamp(0.85, 1.9);
+    let focus_bonus = if focus_results() { 1.3 } else { 1.0 };
+    (base * scale * focus_bonus).clamp(280.0, 900.0)
+}
+
+/// Every card is now collapsible. Users can fold the option blocks they rarely touch,
+/// or switch to "结果优先" from the header to fold them all at once.
 pub fn section_card<R>(
     ui: &mut egui::Ui,
     title: &str,
     subtitle: Option<&str>,
     add: impl FnOnce(&mut egui::Ui) -> R,
-) -> R {
+) -> Option<R> {
     widgets::card(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        let id = egui::Id::new(("section_card", LAYOUT_GENERATION.load(Ordering::Relaxed), title));
+        let default_open = !focus_results() || RESULT_TITLES.contains(&title);
+        let state = egui::containers::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(), id, default_open,
+        );
+        let header = state.show_header(ui, |ui| {
             widgets::section_label(ui, title);
             if let Some(subtitle) = subtitle {
-                ui.label(RichText::new(subtitle).size(10.5).color(theme::dim(ui).gamma_multiply(0.85)));
+                ui.label(RichText::new(subtitle).size(10.0).color(theme::dim(ui).gamma_multiply(0.85)));
             }
         });
-        ui.add_space(6.0);
-        add(ui)
+        let (_toggle, _header, body) = header.body_unindented(|ui| {
+            ui.add_space(2.0);
+            add(ui)
+        });
+        body.map(|inner| inner.inner)
     })
 }
 

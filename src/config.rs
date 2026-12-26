@@ -113,8 +113,6 @@ impl Default for SearchSettings {
 pub struct DocsSettings {
     pub databases: Vec<DocDatabase>,
     pub active_db: String,
-    pub pdf_reader: String,
-    pub ignore_case: bool,
     pub all_terms: bool,
     pub detailed_view: bool,
     pub history: Vec<String>,

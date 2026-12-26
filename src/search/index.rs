@@ -228,6 +228,22 @@ impl SearchDb {
         })
     }
 
+    /// Load the whole index into memory in a single pass. This restores the
+    /// Everything-style fast path: SQLite stays the persistent store, but every
+    /// search runs against the returned slice instead of a full-table SQL scan.
+    /// Called once after a build/load and after incremental changes, never per query.
+    pub fn load_all(&self) -> Result<Vec<FileRecord>, String> {
+        let conn = connect(&self.path)?;
+        let sql = format!("SELECT {SELECT_COLUMNS} FROM files");
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            out.push(record_from_row(row)?);
+        }
+        Ok(out)
+    }
+
     pub fn query(
         &self,
         program: &QueryProgram,
@@ -457,7 +473,7 @@ fn connect(path: &Path) -> Result<Connection, String> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
-         PRAGMA cache_size=-32768;
+         PRAGMA cache_size=-8192;
          PRAGMA temp_store=MEMORY;
          PRAGMA foreign_keys=OFF;",
     )
@@ -733,7 +749,7 @@ pub fn build_database(
     conn.execute_batch(
         "PRAGMA journal_mode=OFF;
          PRAGMA synchronous=OFF;
-         PRAGMA cache_size=-32768;
+         PRAGMA cache_size=-8192;
          PRAGMA temp_store=MEMORY;",
     )
     .map_err(|e| format!("初始化索引数据库失败: {e}"))?;

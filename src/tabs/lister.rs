@@ -261,7 +261,7 @@ impl ListerTab {
                 .column(Column::initial(80.0).at_least(60.0).clip(true))
                 .column(Column::initial(130.0).at_least(90.0).clip(true))
                 .column(Column::remainder().at_least(150.0).clip(true))
-                .max_scroll_height(400.0)
+                .max_scroll_height(super::table_height(400.0))
                 .header(24.0, |mut header| {
                     for title in ["名称", "类型", "大小", "修改时间", "路径"] {
                         header.col(|ui| {
